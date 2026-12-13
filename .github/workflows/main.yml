@@ -127,9 +127,38 @@ jobs:
           path: release/dist
 
   build-wheel:
-    uses: mhils/workflows/.github/workflows/python-build.yml@589b2878317d2d57c315c5825f9a1cfe9c76a7c3
-    with:
-      artifact: binaries.wheel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+          - os: macos-15
+            platform: macos-arm64
+          - os: macos-15-intel
+            platform: macos-x86_64
+          - os: windows-2025
+            platform: windows
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: mhils/workflows/checkout@589b2878317d2d57c315c5825f9a1cfe9c76a7c3
+      - uses: mhils/workflows/setup-uv@589b2878317d2d57c315c5825f9a1cfe9c76a7c3
+      - run: uvx cibuildwheel==4.4.0 --output-dir release/dist
+        env:
+          CIBW_BUILD: cp312-*
+          CIBW_SKIP: '*-musllinux_*'
+          CIBW_ARCHS: native
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux2014
+          CIBW_MANYLINUX_AARCH64_IMAGE: manylinux2014
+      - if: matrix.platform == 'linux-x86_64'
+        run: uv build --sdist --out-dir release/dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: binaries.wheel.${{ matrix.platform }}
+          path: release/dist
+          if-no-files-found: error
 
   build-windows-installer:
     runs-on: windows-latest
@@ -184,7 +213,7 @@ jobs:
       - uses: mhils/workflows/checkout@589b2878317d2d57c315c5825f9a1cfe9c76a7c3
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: binaries.wheel
+          name: binaries.wheel.linux-x86_64
           path: release/docker
       - name: Build container
         run: docker build --tag localtesting release/docker
@@ -251,7 +280,7 @@ jobs:
       - uses: mhils/workflows/checkout@589b2878317d2d57c315c5825f9a1cfe9c76a7c3
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: binaries.wheel
+          name: binaries.wheel.linux-x86_64
           path: release/docker
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v1.6.0

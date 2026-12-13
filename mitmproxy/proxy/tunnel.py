@@ -121,6 +121,9 @@ class TunnelLayer(layer.Layer):
         ):
             if isinstance(command, commands.SendData):
                 yield from self.send_data(command.data)
+            elif isinstance(command, (commands.DrainWriter, commands.SetReadPaused)):
+                command.connection = self.tunnel_connection
+                yield command
             elif isinstance(command, commands.CloseConnection):
                 if self.conn != self.tunnel_connection:
                     self.conn.state &= ~connection.ConnectionState.CAN_WRITE

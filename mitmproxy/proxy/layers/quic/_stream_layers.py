@@ -103,7 +103,18 @@ class QuicLayer(tunnel.TunnelLayer):
         self, command: commands.Command
     ) -> layer.CommandGenerator[None]:
         """Turns stream commands into aioquic connection invocations."""
-        if isinstance(command, QuicStreamCommand) and command.connection is self.conn:
+        if (
+            isinstance(command, commands.CheckSendCapacity)
+            and command.connection is self.conn
+        ):
+            assert self.quic
+            # aioquic retains stream data until it is acknowledged, including retransmissions.
+            pending = sum(
+                stream.sender._buffer_stop - stream.sender._buffer_start
+                for stream in self.quic._streams.values()
+            )
+            command.capacity = min(command.capacity, max(0, 256 * 1024 - pending - 8))
+        elif isinstance(command, QuicStreamCommand) and command.connection is self.conn:
             assert self.quic
             if isinstance(command, SendQuicStreamData):
                 self.quic.send_stream_data(

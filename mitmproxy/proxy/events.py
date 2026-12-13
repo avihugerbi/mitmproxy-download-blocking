@@ -111,6 +111,12 @@ class OpenConnectionCompleted(CommandCompleted):
 
 
 @dataclass(repr=False)
+class DrainWriterCompleted(CommandCompleted):
+    command: commands.DrainWriter
+    reply: bool
+
+
+@dataclass(repr=False)
 class HookCompleted(CommandCompleted):
     command: commands.StartHook
     reply: None = None

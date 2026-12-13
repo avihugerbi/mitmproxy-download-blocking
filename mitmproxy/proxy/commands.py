@@ -91,6 +91,27 @@ class OpenConnection(ConnectionCommand):
     blocking = True
 
 
+class DrainWriter(ConnectionCommand):
+    """Wait for the transport to accept more data."""
+
+    blocking = True
+
+
+class CheckSendCapacity(ConnectionCommand):
+    """Limit a replay batch to the available protocol send capacity."""
+
+    def __init__(self, connection: Connection, stream_id: int, capacity: int):
+        super().__init__(connection)
+        self.stream_id = stream_id
+        self.capacity = capacity
+
+
+class SetReadPaused(ConnectionCommand):
+    def __init__(self, connection: Connection, *, paused: bool):
+        super().__init__(connection)
+        self.paused = paused
+
+
 class CloseConnection(ConnectionCommand):
     """
     Close a connection. If the client connection is closed,

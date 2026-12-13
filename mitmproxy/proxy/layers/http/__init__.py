@@ -7,11 +7,13 @@ from logging import DEBUG
 from logging import WARNING
 
 import wsproto.handshake
+from h2.exceptions import StreamClosedError
 
 from ...context import Context
 from ...mode_specs import ReverseMode
 from ...mode_specs import UpstreamMode
 from ..quic import QuicStreamEvent
+from . import _download
 from ._base import HttpCommand
 from ._base import HttpConnection
 from ._base import ReceiveHttp
@@ -109,6 +111,7 @@ class GetHttpConnection(HttpCommand):
     tls: bool
     via: server_spec.ServerSpec | None
     transport_protocol: TransportProtocol = "tcp"
+    reuse: bool = True
 
     def __hash__(self):
         return id(self)
@@ -156,12 +159,61 @@ class DropStream(HttpCommand):
     stream_id: StreamId
 
 
+@dataclass
+class RangeConnection(HttpEvent):
+    connection: Connection | None
+
+
+@dataclass
+class StartRangeRequest(HttpCommand):
+    request: "RangeRequest"
+
+
+class RangeRequest(layer.Layer):
+    def __init__(self, context: Context, stream_id: int, request: http.Request):
+        super().__init__(context)
+        self.stream_id = stream_id
+        self.request = request
+        self.active = True
+
+    def _handle_event(self, event: events.Event) -> layer.CommandGenerator[None]:
+        assert isinstance(event, events.Start)
+        origin = self.context.server
+        assert origin.address
+        connection, _ = yield GetHttpConnection(
+            origin.address,
+            origin.tls,
+            origin.via,
+            origin.transport_protocol,
+            reuse=False,
+        )
+        if not self.active:
+            if connection:
+                yield commands.CloseConnection(connection)
+            return
+        yield ReceiveHttp(RangeConnection(self.stream_id, connection))
+        if connection and self.active:
+            yield SendHttp(
+                RequestHeaders(self.stream_id, self.request, True), connection
+            )
+            yield SendHttp(RequestEndOfMessage(self.stream_id), connection)
+
+
 class HttpStream(layer.Layer):
     request_body_buf: ReceiveBuffer
     response_body_buf: ReceiveBuffer
     flow: http.HTTPFlow
     stream_id: StreamId
     child_layer: layer.Layer | None = None
+    download_spool: _download.Spool | None = None
+    download_verifier: _download.Verifier | None = None
+    download_wakeup: commands.RequestWakeup | None = None
+    replay_wakeup: commands.RequestWakeup | None = None
+    range_request: RangeRequest | None = None
+    range_connection: Connection | None = None
+    download_read_paused = False
+    download_replay_tail: bytes | None = None
+    download_pending: list[HttpEvent]
 
     @cached_property
     def mode(self) -> HTTPMode:
@@ -190,10 +242,15 @@ class HttpStream(layer.Layer):
                 f")"
             )
 
-    @expect(events.Start, HttpEvent)
+    @expect(events.Start, events.Wakeup, HttpEvent)
     def _handle_event(self, event: events.Event) -> layer.CommandGenerator[None]:
         if isinstance(event, events.Start):
             self.client_state = self.state_wait_for_request_headers
+        elif isinstance(event, events.Wakeup):
+            yield from self.download_timer(event)
+        elif isinstance(event, HttpEvent) and event.stream_id != self.stream_id:
+            if self.range_request is not None:
+                yield from self.receive_range_verification(event)
         elif isinstance(event, (RequestProtocolError, ResponseProtocolError)):
             yield from self.handle_protocol_error(event)
         elif isinstance(
@@ -424,10 +481,396 @@ class HttpStream(layer.Layer):
         if (yield from self.check_killed(True)):
             return
 
-        elif self.flow.response.stream and not event.end_stream:
+        if self.context.options.download_blocking_hashes:
+            if (
+                self.flow.response.headers.get("content-type", "")
+                .split(";", 1)[0]
+                .strip()
+                .lower()
+                == "text/event-stream"
+            ):
+                if not event.end_stream:
+                    yield from self.start_response_stream()
+                    return
+            elif (
+                self.flow.request.method.upper() != "HEAD"
+                and self.flow.response.status_code >= 200
+                and self.flow.response.status_code not in (204, 304)
+            ):
+                yield from self.start_download_verification(event)
+                return
+
+        if self.flow.response.stream and not event.end_stream:
             yield from self.start_response_stream()
         else:
             self.server_state = self.state_consume_response_body
+
+    def start_download_verification(
+        self, event: ResponseHeaders
+    ) -> layer.CommandGenerator[None]:
+        options = self.context.options
+        response = event.response
+        self.download_hashes = frozenset(
+            digest.lower() for digest in options.download_blocking_hashes
+        )
+        self.download_quota = options.download_blocking_disk_quota
+        self.download_idle = options.download_blocking_idle_timeout
+        self.download_is_range = response.status_code == 206
+        self.download_body_limit = human.parse_size(options.body_size_limit)
+        self.download_spool = _download.Spool(self.download_quota)
+        response.stream = True
+        self.server_state = self.receive_download
+        try:
+            self.download_size = expected_http_body_size(self.flow.request, response)
+            if not self.download_is_range:
+                self.download_verifier = _download.Verifier(
+                    _download.content_coding(response), self.download_quota
+                )
+        except _download.VERIFICATION_ERRORS as exc:
+            yield from self.fail_download(str(exc))
+            return
+        self.download_deadline = time.monotonic() + self.download_idle
+        self.download_wakeup = commands.RequestWakeup(self.download_idle)
+        yield self.download_wakeup
+
+    def receive_download(self, event: HttpEvent) -> layer.CommandGenerator[None]:
+        assert self.flow.response and self.download_spool is not None
+        spool = self.download_spool
+        if isinstance(event, ResponseData):
+            self.download_deadline = time.monotonic() + self.download_idle
+            if (
+                self.download_body_limit is not None
+                and spool.size + len(event.data) > self.download_body_limit
+            ):
+                yield from self.fail_download(
+                    "body exceeds mitmproxy's body_size_limit"
+                )
+                return
+            for pos in range(0, len(event.data), _download.CHUNK_SIZE):
+                data = event.data[pos : pos + _download.CHUNK_SIZE]
+                try:
+                    spool.write(data)
+                    if self.download_verifier is not None:
+                        self.download_verifier.write(data)
+                except _download.VERIFICATION_ERRORS as exc:
+                    if self.download_is_range:
+                        yield from self.fallback_range_while_receiving(event.data[pos:])
+                    else:
+                        yield from self.fail_download(str(exc))
+                    return
+        elif isinstance(event, ResponseTrailers):
+            self.download_deadline = time.monotonic() + self.download_idle
+            self.flow.response.trailers = event.trailers
+        elif isinstance(event, ResponseEndOfMessage):
+            self.download_wakeup = None
+            if self.download_is_range:
+                yield from self.verify_ranges()
+                return
+            try:
+                if (
+                    self.download_size is not None
+                    and self.download_size >= 0
+                    and spool.size != self.download_size
+                ):
+                    raise ValueError("incomplete HTTP response")
+                assert self.download_verifier is not None
+                verdict = self.download_verifier.finish()
+            except _download.VERIFICATION_ERRORS as exc:
+                yield from self.fail_download(str(exc), cancel_origin=False)
+            else:
+                yield from self.finish_download(verdict)
+
+    def verify_ranges(self) -> layer.CommandGenerator[None]:
+        assert self.flow.response and self.download_spool is not None
+        try:
+            self.held_ranges = _download.HeldRanges(
+                self.flow.response, self.download_spool
+            )
+            parts = self.held_ranges.complete_parts()
+            if parts:
+                self.download_verifier = _download.Verifier(
+                    self.held_ranges.coding, self.download_quota
+                )
+                for first, last, source in parts:
+                    for offset in range(0, last - first, _download.CHUNK_SIZE):
+                        data = self.download_spool.read(
+                            source + offset,
+                            min(_download.CHUNK_SIZE, last - first - offset),
+                        )
+                        if len(self.held_ranges.parts) > 1:
+                            self.held_ranges.compare(first + offset, data)
+                        self.download_verifier.write(data)
+                verdict = self.download_verifier.finish()
+                yield from self.finish_download(verdict)
+                return
+        except _download.VERIFICATION_ERRORS:
+            yield from self.finish_download(None)
+            return
+
+        self.range_etag = _download.strong_etag(self.flow.response)
+        self.range_size = self.held_ranges.total
+        if (
+            not self.range_etag
+            or max(self.held_ranges.minimum_size, self.range_size or 0)
+            > self.download_quota
+            or self.flow.request.method != "GET"
+        ):
+            yield from self.finish_download(None)
+            return
+
+        request = self.flow.request.copy()
+        for header in (
+            "range",
+            "if-range",
+            "if-none-match",
+            "if-modified-since",
+            "if-unmodified-since",
+            "content-length",
+            "transfer-encoding",
+            "expect",
+            "trailer",
+        ):
+            request.headers.pop(header, None)
+        request.headers["if-match"] = self.range_etag
+        request.data.content = b""
+        request.trailers = None
+        self.range_offset = 0
+        self.range_request = RangeRequest(self.context.fork(), ~self.stream_id, request)
+        self.server_state = self.state_errored
+        range_timeout = min(self.download_idle, 10)
+        self.download_deadline = time.monotonic() + range_timeout
+        self.download_wakeup = commands.RequestWakeup(range_timeout)
+        yield self.download_wakeup
+        yield StartRangeRequest(self.range_request)
+
+    def receive_range_verification(
+        self, event: HttpEvent
+    ) -> layer.CommandGenerator[None]:
+        if isinstance(event, RangeConnection):
+            self.range_connection = event.connection
+            if event.connection is None or time.monotonic() >= self.download_deadline:
+                yield from self.finish_download(None)
+            return
+        if time.monotonic() >= self.download_deadline:
+            yield from self.finish_download(None)
+            return
+        verdict = None
+        try:
+            if isinstance(event, ResponseHeaders):
+                response = event.response
+                assert self.range_request is not None
+                size = expected_http_body_size(self.range_request.request, response)
+                validate_headers(response)
+                if (
+                    response.status_code != 200
+                    or _download.strong_etag(response) != self.range_etag
+                    or _download.content_coding(response) != self.held_ranges.coding
+                ):
+                    raise ValueError(
+                        "full response does not identify the held representation"
+                    )
+                if size is not None and size >= 0:
+                    if (
+                        not self.held_ranges.minimum_size <= size <= self.download_quota
+                        or (self.range_size is not None and self.range_size != size)
+                    ):
+                        raise ValueError("unexpected full response length")
+                    self.range_size = size
+                self.download_verifier = _download.Verifier(
+                    self.held_ranges.coding, self.download_quota
+                )
+                return
+            if isinstance(event, ResponseData):
+                if self.download_verifier is None or self.range_offset + len(
+                    event.data
+                ) > (self.range_size or self.download_quota):
+                    raise ValueError("unexpected conditional response bytes")
+                self.held_ranges.compare(self.range_offset, event.data)
+                self.download_verifier.write(event.data)
+                self.range_offset += len(event.data)
+                return
+            if isinstance(event, ResponseTrailers):
+                return
+            if (
+                isinstance(event, ResponseEndOfMessage)
+                and self.download_verifier is not None
+                and self.range_offset >= self.held_ranges.minimum_size
+                and (self.range_size is None or self.range_offset == self.range_size)
+            ):
+                verdict = self.download_verifier.finish()
+        except _download.VERIFICATION_ERRORS:
+            pass
+        yield from self.finish_download(verdict)
+
+    def download_timer(self, event: events.Wakeup) -> layer.CommandGenerator[None]:
+        if event.command is self.replay_wakeup:
+            self.replay_wakeup = None
+            yield from self.replay_download()
+        elif event.command is self.download_wakeup:
+            self.download_wakeup = None
+            if self.range_request is not None:
+                yield from self.finish_download(None)
+            elif (remaining := self.download_deadline - time.monotonic()) > 0:
+                self.download_wakeup = commands.RequestWakeup(remaining)
+                yield self.download_wakeup
+            elif self.download_is_range:
+                yield from self.fallback_range_while_receiving(b"")
+            else:
+                yield from self.fail_download("upstream idle timeout")
+
+    def close_download_verification(self) -> layer.CommandGenerator[None]:
+        self.download_wakeup = None
+        if self.download_verifier is not None:
+            self.download_verifier.close()
+            self.download_verifier = None
+        if self.range_request is not None:
+            self.range_request.active = False
+            self.range_request = None
+        if self.range_connection is not None:
+            connection, self.range_connection = self.range_connection, None
+            yield commands.CloseConnection(connection)
+
+    def close_download(self) -> layer.CommandGenerator[None]:
+        yield from self.close_download_verification()
+        self.replay_wakeup = None
+        if self.download_read_paused:
+            self.download_read_paused = False
+            yield commands.SetReadPaused(self.context.server, paused=False)
+        if self.download_spool is not None:
+            self.download_spool.close()
+            self.download_spool = None
+
+    def fail_download(
+        self, reason: str, *, cancel_origin: bool = True
+    ) -> layer.CommandGenerator[None]:
+        yield from self.close_download()
+        self.server_state = self.state_errored
+        if cancel_origin:
+            yield SendHttp(
+                RequestProtocolError(self.stream_id, reason, ErrorCode.CANCEL),
+                self.context.server,
+            )
+        self.flow.response = http.Response.make(
+            502, f"Download verification could not complete: {reason}\n"
+        )
+        yield from self.send_response()
+
+    def finish_download(self, verdict: str | None) -> layer.CommandGenerator[None]:
+        assert self.flow.response and self.download_spool is not None
+        yield from self.close_download_verification()
+        if verdict in self.download_hashes:
+            yield from self.close_download()
+            self.flow.response = http.Response.make(
+                403, b"Download blocked by hash denylist.\n"
+            )
+            yield from self.send_response()
+            return
+
+        self.server_state = self.state_done
+        self.flow.response.timestamp_end = time.time()
+        yield HttpResponseHook(self.flow)
+        if (yield from self.check_killed(False)):
+            yield from self.close_download()
+            yield DropStream(self.stream_id)
+            return
+        self.download_replay_offset = 0
+        self.download_replay_tail = None
+        done = not (self.download_spool.size or self.flow.response.trailers)
+        yield SendHttp(
+            ResponseHeaders(self.stream_id, self.flow.response, done),
+            self.context.client,
+        )
+        yield from self.replay_download()
+
+    def fallback_range_while_receiving(
+        self, tail: bytes
+    ) -> layer.CommandGenerator[None]:
+        yield from self.close_download_verification()
+        self.download_replay_offset = 0
+        self.download_replay_tail = tail
+        self.download_pending = []
+        self.server_state = self.queue_range_fallback
+        self.download_read_paused = True
+        yield commands.SetReadPaused(self.context.server, paused=True)
+        assert self.flow.response
+        yield SendHttp(
+            ResponseHeaders(self.stream_id, self.flow.response, False),
+            self.context.client,
+        )
+        yield from self.replay_download()
+
+    def queue_range_fallback(self, event: HttpEvent) -> layer.CommandGenerator[None]:
+        self.download_pending.append(event)
+        yield from ()
+
+    def replay_download(self) -> layer.CommandGenerator[None]:
+        spool = self.download_spool
+        assert spool is not None and self.flow.response
+        client = self.context.client
+        if self.download_replay_offset < spool.size:
+            capacity = commands.CheckSendCapacity(
+                client, self.stream_id, _download.CHUNK_SIZE
+            )
+            yield capacity
+            if capacity.capacity:
+                try:
+                    data = spool.read(
+                        self.download_replay_offset,
+                        min(
+                            capacity.capacity, spool.size - self.download_replay_offset
+                        ),
+                    )
+                except OSError as exc:
+                    yield from self.close_download()
+                    yield SendHttp(
+                        ResponseProtocolError(
+                            self.stream_id, str(exc), ErrorCode.CANCEL
+                        ),
+                        client,
+                    )
+                    self.flow.live = False
+                    yield DropStream(self.stream_id)
+                    return
+                self.download_replay_offset += len(data)
+                yield SendHttp(ResponseData(self.stream_id, data), client)
+                if client.transport_protocol == "tcp":
+                    if not (yield commands.DrainWriter(client)):
+                        yield from self.handle_protocol_error(
+                            RequestProtocolError(
+                                self.stream_id,
+                                "client disconnected during download",
+                                ErrorCode.CLIENT_DISCONNECTED,
+                            )
+                        )
+                        return
+                    if (yield from self.check_killed(False)):
+                        yield from self.close_download()
+                        yield DropStream(self.stream_id)
+                        return
+            self.replay_wakeup = commands.RequestWakeup(
+                0 if capacity.capacity else 0.01
+            )
+            yield self.replay_wakeup
+            return
+
+        yield from self.close_download()
+        if self.download_replay_tail is not None:
+            if self.download_replay_tail:
+                yield SendHttp(
+                    ResponseData(self.stream_id, self.download_replay_tail), client
+                )
+            self.download_replay_tail = None
+            self.server_state = self.state_stream_response_body
+            for event in self.download_pending:
+                yield from self.state_stream_response_body(event)
+            self.download_pending.clear()
+            return
+        if self.flow.response.trailers:
+            yield SendHttp(
+                ResponseTrailers(self.stream_id, self.flow.response.trailers), client
+            )
+        if self.client_state == self.state_done:
+            yield from self.flow_done()
 
     def start_response_stream(self) -> layer.CommandGenerator[None]:
         assert self.flow.response
@@ -723,6 +1166,17 @@ class HttpStream(layer.Layer):
     def handle_protocol_error(
         self, event: RequestProtocolError | ResponseProtocolError
     ) -> layer.CommandGenerator[None]:
+        if self.download_spool is not None:
+            if (
+                isinstance(event, ResponseProtocolError)
+                and self.server_state == self.receive_download
+            ):
+                yield from self.fail_download(
+                    "the upstream response was incomplete or invalid",
+                    cancel_origin=False,
+                )
+                return
+            yield from self.close_download()
         is_client_error_but_we_already_talk_upstream = (
             isinstance(event, RequestProtocolError)
             and self.client_state in (self.state_stream_request_body, self.state_done)
@@ -1035,7 +1489,8 @@ class HttpLayer(layer.Layer):
                 if isinstance(command.event, RequestHeaders):
                     yield from self.make_stream(command.event.stream_id)
                 try:
-                    stream = self.streams[command.event.stream_id]
+                    stream_id = command.event.stream_id
+                    stream = self.streams[stream_id if stream_id >= 0 else ~stream_id]
                 except KeyError:
                     # We may be getting data or errors for a stream even though we've already finished handling it,
                     # see for example https://github.com/mitmproxy/mitmproxy/issues/5343.
@@ -1045,10 +1500,29 @@ class HttpLayer(layer.Layer):
             elif isinstance(command, SendHttp):
                 conn = self.connections[command.connection]
                 yield from self.event_to_child(conn, command.event)
+            elif isinstance(command, commands.CheckSendCapacity):
+                conn = self.connections[command.connection]
+                if isinstance(conn, Http2Server):
+                    try:
+                        command.capacity = max(
+                            0,
+                            min(
+                                command.capacity,
+                                conn.h2_conn.local_flow_control_window(
+                                    command.stream_id
+                                ),
+                            ),
+                        )
+                    except StreamClosedError:
+                        command.capacity = 0
+                elif isinstance(conn, Http3Server):
+                    yield command
+            elif isinstance(command, StartRangeRequest):
+                yield from self.event_to_child(command.request, events.Start())
             elif isinstance(command, DropStream):
                 self.streams.pop(command.stream_id, None)
             elif isinstance(command, GetHttpConnection):
-                yield from self.get_connection(command)
+                yield from self.get_connection(command, reuse=command.reuse)
             elif isinstance(command, RegisterHttpConnection):
                 yield from self.register_connection(command)
             elif isinstance(command, commands.OpenConnection):

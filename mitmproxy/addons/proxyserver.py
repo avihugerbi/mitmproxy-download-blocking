@@ -8,6 +8,7 @@ import asyncio
 import collections
 import ipaddress
 import logging
+import re
 from collections.abc import Iterable
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -226,6 +227,17 @@ class Proxyserver(ServerManager):
         self.is_running = True
 
     def configure(self, updated) -> None:
+        if "download_blocking_hashes" in updated and any(
+            not re.fullmatch(r"[0-9a-fA-F]{64}", digest)
+            for digest in ctx.options.download_blocking_hashes
+        ):
+            raise exceptions.OptionsError(
+                "Download blocking hashes must be SHA-256 hex digests."
+            )
+        for name in ("download_blocking_disk_quota", "download_blocking_idle_timeout"):
+            if name in updated and getattr(ctx.options, name) <= 0:
+                raise exceptions.OptionsError(f"{name} must be greater than zero.")
+
         if "stream_large_bodies" in updated:
             try:
                 human.parse_size(ctx.options.stream_large_bodies)

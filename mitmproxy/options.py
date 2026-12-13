@@ -151,6 +151,25 @@ class Options(optmanager.OptManager):
             "Enable/disable support for QUIC and HTTP/3. Enabled by default.",
         )
         self.add_option(
+            "download_blocking_hashes",
+            Sequence[str],
+            [],
+            "SHA-256 hash denylist for decoded HTTP response bodies. "
+            "A nonempty list enables download blocking.",
+        )
+        self.add_option(
+            "download_blocking_disk_quota",
+            int,
+            3 * 1024**3,
+            "Aggregate download verification spool quota in bytes.",
+        )
+        self.add_option(
+            "download_blocking_idle_timeout",
+            int,
+            30,
+            "Maximum upstream inactivity in seconds while holding a response for verification.",
+        )
+        self.add_option(
             "http_connect_send_host_header",
             bool,
             True,

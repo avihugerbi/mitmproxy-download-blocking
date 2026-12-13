@@ -1,7 +1,7 @@
 FROM python:3.15-trixie AS wheelbuilder
 
-COPY mitmproxy-*-py3-none-any.whl /wheels/
-RUN pip install wheel && pip wheel --wheel-dir /wheels /wheels/*.whl
+COPY mitmproxy-*.tar.gz /src/
+RUN pip wheel --wheel-dir /wheels /src/*.tar.gz
 
 FROM python:3.15-slim-trixie
 

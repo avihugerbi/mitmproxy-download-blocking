@@ -56,7 +56,7 @@ def wheel():
         ver = version()  # assert for tags that the version matches the tag.
     else:
         ver = "*"
-    (whl,) = DIST_DIR.glob(f"mitmproxy-{ver}-py3-none-any.whl")
+    (whl,) = DIST_DIR.glob(f"mitmproxy-{ver}-cp312-abi3-*.whl")
     print(f"Found wheel package: {whl}")
 
 

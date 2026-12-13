@@ -17,10 +17,12 @@ from ._events import RequestData
 from ._events import RequestEndOfMessage
 from ._events import RequestHeaders
 from ._events import RequestProtocolError
+from ._events import RequestTrailers
 from ._events import ResponseData
 from ._events import ResponseEndOfMessage
 from ._events import ResponseHeaders
 from ._events import ResponseProtocolError
+from ._events import ResponseTrailers
 from mitmproxy import http
 from mitmproxy import version
 from mitmproxy.connection import Connection
@@ -52,6 +54,7 @@ class Http1Connection(HttpConnection, metaclass=abc.ABCMeta):
     ReceiveProtocolError: type[RequestProtocolError | ResponseProtocolError]
     ReceiveData: type[RequestData | ResponseData]
     ReceiveEndOfMessage: type[RequestEndOfMessage | ResponseEndOfMessage]
+    ReceiveTrailers: type[RequestTrailers | ResponseTrailers]
 
     def __init__(self, context: Context, conn: Connection):
         super().__init__(context, conn)
@@ -115,7 +118,11 @@ class Http1Connection(HttpConnection, metaclass=abc.ABCMeta):
             elif isinstance(h11_event, h11.EndOfMessage):
                 assert self.request
                 if h11_event.headers:
-                    raise NotImplementedError(f"HTTP trailers are not implemented yet.")
+                    yield ReceiveHttp(
+                        self.ReceiveTrailers(
+                            self.stream_id, http.Headers(h11_event.headers.raw_items())
+                        )
+                    )
                 if self.request.data.method.upper() != b"CONNECT":
                     yield ReceiveHttp(self.ReceiveEndOfMessage(self.stream_id))
                 is_request = isinstance(self, Http1Server)
@@ -226,6 +233,8 @@ class Http1Server(Http1Connection):
     ReceiveProtocolError = RequestProtocolError
     ReceiveData = RequestData
     ReceiveEndOfMessage = RequestEndOfMessage
+    ReceiveTrailers = RequestTrailers
+    response_trailers: http.Headers | None = None
     stream_id: int
 
     def __init__(self, context: Context):
@@ -236,6 +245,7 @@ class Http1Server(Http1Connection):
         assert event.stream_id == self.stream_id
         if isinstance(event, ResponseHeaders):
             self.response = response = event.response
+            self.response_trailers = None
 
             if response.is_http2 or response.is_http3:
                 response = response.copy()
@@ -246,6 +256,15 @@ class Http1Server(Http1Connection):
                 # Shall we set a Content-Length header here if there is none?
                 # For now, let's try to modify as little as possible.
 
+            if (
+                response.trailers
+                and "chunked"
+                not in response.headers.get("transfer-encoding", "").lower()
+            ):
+                response = response.copy()
+                response.headers.pop("content-length", None)
+                response.headers["transfer-encoding"] = "chunked"
+                self.response = response
             raw = http1.assemble_response_head(response)
             yield commands.SendData(self.conn, raw)
         elif isinstance(event, ResponseData):
@@ -256,6 +275,8 @@ class Http1Server(Http1Connection):
                 raw = event.data
             if raw:
                 yield commands.SendData(self.conn, raw)
+        elif isinstance(event, ResponseTrailers):
+            self.response_trailers = event.trailers
         elif isinstance(event, ResponseEndOfMessage):
             assert self.request
             assert self.response
@@ -264,7 +285,10 @@ class Http1Server(Http1Connection):
                 and "chunked"
                 in self.response.headers.get("transfer-encoding", "").lower()
             ):
-                yield commands.SendData(self.conn, b"0\r\n\r\n")
+                trailers = (
+                    bytes(self.response_trailers) if self.response_trailers else b""
+                )
+                yield commands.SendData(self.conn, b"0\r\n" + trailers + b"\r\n")
             yield from self.mark_done(response=True)
         elif isinstance(event, ResponseProtocolError):
             if not (self.conn.state & ConnectionState.CAN_WRITE):
@@ -342,6 +366,7 @@ class Http1Client(Http1Connection):
     ReceiveProtocolError = ResponseProtocolError
     ReceiveData = ResponseData
     ReceiveEndOfMessage = ResponseEndOfMessage
+    ReceiveTrailers = ResponseTrailers
 
     def __init__(self, context: Context):
         super().__init__(context, context.server)
@@ -384,10 +409,16 @@ class Http1Client(Http1Connection):
                 raw = event.data
             if raw:
                 yield commands.SendData(self.conn, raw)
+        elif isinstance(event, RequestTrailers):
+            assert self.request
+            self.request.trailers = event.trailers
         elif isinstance(event, RequestEndOfMessage):
             assert self.request
             if "chunked" in self.request.headers.get("transfer-encoding", "").lower():
-                yield commands.SendData(self.conn, b"0\r\n\r\n")
+                trailers = (
+                    bytes(self.request.trailers) if self.request.trailers else b""
+                )
+                yield commands.SendData(self.conn, b"0\r\n" + trailers + b"\r\n")
             elif http1.expected_http_body_size(self.request, self.response) == -1:
                 yield commands.CloseTcpConnection(self.conn, half_close=True)
             yield from self.mark_done(request=True)

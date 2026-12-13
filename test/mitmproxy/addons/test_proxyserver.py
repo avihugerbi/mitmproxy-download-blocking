@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import random
 import ssl
 from collections.abc import AsyncGenerator
 from collections.abc import Callable
@@ -11,6 +13,8 @@ from typing import ClassVar
 from typing import TypeVar
 from unittest.mock import Mock
 
+import h2.connection
+import h2.events
 import pytest
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.asyncio.server import QuicServer
@@ -32,8 +36,10 @@ from mitmproxy.addons.next_layer import NextLayer
 from mitmproxy.addons.proxyserver import Proxyserver
 from mitmproxy.addons.tlsconfig import TlsConfig
 from mitmproxy.connection import Address
+from mitmproxy.net import encoding
 from mitmproxy.proxy import layers
 from mitmproxy.proxy import server_hooks
+from mitmproxy.proxy.layers.http import _download
 from mitmproxy.test import taddons
 from mitmproxy.test import tflow
 from mitmproxy.test.tflow import tclient_conn
@@ -882,3 +888,470 @@ async def test_regular_http3(caplog_async, monkeypatch) -> None:
             tctx.configure(ps, server=False)
             await caplog_async.await_log("stopped")
             await _wait_for_connection_closes(ps)
+
+
+@pytest.mark.parametrize(
+    "case, expected, fetches",
+    [
+        ("allowed", 206, 1),
+        ("blocked", 403, 1),
+        ("unknown-total", 403, 1),
+        ("changed", 206, 1),
+        ("disagrees", 206, 1),
+        ("range-fetch-timeout", 206, 1),
+        ("weak", 206, 0),
+        ("complete", 403, 0),
+        ("sse", 206, 0),
+        ("bad-coding", 502, 0),
+        ("idle", 502, 0),
+        ("quota", 502, 0),
+        ("range-quota", 206, 0),
+        ("truncated", 502, 0),
+    ],
+)
+async def test_download_blocking_http1(tmp_path, case, expected, fetches):
+    content = b"the complete file"
+    partial = content[4:10]
+    first_event = b"data: first\n\n"
+    last_event = b"data: last\n\n"
+    conditional = []
+    original_heads = []
+    end_sse = asyncio.Event()
+
+    async def origin(reader, writer):
+        request = (await reader.readuntil(b"\r\n\r\n")).lower()
+        is_conditional = b"if-match:" in request
+        if is_conditional:
+            conditional.append(request)
+            assert b'if-match: "version"\r\n' in request
+            assert b"authorization: fixture\r\n" in request
+            assert b"accept-encoding: gzip, identity\r\n" in request
+            assert b"range:" not in request
+            if case == "range-fetch-timeout":
+                await reader.read()
+                return
+            body = (
+                content
+                if case != "disagrees"
+                else content[:4] + b"xxxxxx" + content[10:]
+            )
+            status = 200
+            etag = b'"changed"' if case == "changed" else b'"version"'
+            headers = [(b"etag", etag)]
+        elif case in ("bad-coding", "idle", "quota", "truncated"):
+            status, body = 200, content
+            headers = [(b"content-encoding", b"gzip")] if case == "bad-coding" else []
+        else:
+            status = 206
+            body = content if case == "complete" else partial
+            start = 0 if case == "complete" else 4
+            size = "*" if case == "unknown-total" else str(len(content))
+            if case == "sse":
+                body = first_event + last_event
+                start, size = 0, str(len(body))
+            headers = [
+                (
+                    b"content-range",
+                    f"bytes {start}-{start + len(body) - 1}/{size}".encode(),
+                ),
+                (b"etag", b'W/"version"' if case == "weak" else b'"version"'),
+            ]
+            if case == "sse":
+                headers.append((b"content-type", b"text/event-stream; charset=utf-8"))
+        chunked = case == "allowed" and not is_conditional
+        if chunked:
+            headers[:0] = [
+                (b"Transfer-Encoding", b"chunked"),
+                (b"Trailer", b"x-fixture"),
+            ]
+        else:
+            headers.insert(0, (b"Content-Length", str(len(body)).encode()))
+        head = (
+            f"HTTP/1.1 {status} Origin\r\nConnection: close\r\n".encode()
+            + b"".join(name + b": " + value + b"\r\n" for name, value in headers)
+            + b"\r\n"
+        )
+        if not is_conditional:
+            original_heads.append(head)
+        writer.write(head)
+        if case == "idle":
+            await writer.drain()
+            await reader.read()
+            return
+        if case == "sse":
+            writer.write(first_event)
+            await writer.drain()
+            await end_sse.wait()
+            writer.write(last_event)
+        elif chunked:
+            writer.write(b"6\r\n" + body + b"\r\n0\r\nx-fixture: keep\r\n\r\n")
+        else:
+            writer.write(body[:-3] if case == "truncated" else body)
+        await writer.drain()
+
+    ps = Proxyserver()
+    deny = first_event + last_event if case == "sse" else content
+    verify_hash = (
+        "0" * 64 if case in ("allowed", "changed") else hashlib.sha256(deny).hexdigest()
+    )
+    quota = 4 if case in ("quota", "range-quota") else 1048576
+    with taddons.context(ps, NextLayer()) as tctx:
+        async with tcp_server(origin) as addr:
+            mode = f"reverse:http://{addr[0]}:{addr[1]}@127.0.0.1:0"
+            tctx.configure(
+                ps,
+                mode=[mode],
+                confdir=str(tmp_path),
+                download_blocking_hashes=[verify_hash],
+                download_blocking_disk_quota=quota,
+                download_blocking_idle_timeout=1,
+            )
+            assert await ps.setup_servers()
+            ps.running()
+            reader, writer = await asyncio.open_connection(*ps.listen_addrs()[0])
+            try:
+                writer.write(
+                    b"GET /download HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n"
+                    b"Range: bytes=4-9\r\nAuthorization: fixture\r\n"
+                    b"Accept-Encoding: gzip, identity\r\n\r\n"
+                )
+                head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+                assert head.startswith(f"HTTP/1.1 {expected} ".encode())
+                if expected == 206:
+                    assert head == original_heads[0]
+                if case == "sse":
+                    assert (
+                        await asyncio.wait_for(reader.readexactly(len(first_event)), 1)
+                        == first_event
+                    )
+                    end_sse.set()
+                    assert await asyncio.wait_for(reader.read(), 2) == last_event
+                elif case == "allowed":
+                    assert (
+                        await asyncio.wait_for(reader.read(), 2)
+                        == b"6\r\n" + partial + b"\r\n0\r\nx-fixture: keep\r\n\r\n"
+                    )
+                elif expected == 206:
+                    assert (
+                        await asyncio.wait_for(reader.readexactly(len(partial)), 1)
+                        == partial
+                    )
+                    assert not await asyncio.wait_for(reader.read(), 2)
+                elif expected == 403:
+                    assert (
+                        await asyncio.wait_for(reader.read(), 2)
+                        == b"Download blocked by hash denylist.\n"
+                    )
+                else:
+                    assert (
+                        b"Download verification could not complete"
+                        in await asyncio.wait_for(reader.read(), 2)
+                    )
+                assert len(conditional) == fetches
+                assert _download.Spool.total_size == 0
+            finally:
+                end_sse.set()
+                writer.close()
+                await writer.wait_closed()
+                await ps.servers.update([])
+                await _wait_for_connection_closes(ps)
+
+
+async def test_download_blocking_reverse_http3(tmp_path):
+    body = b"http3 test file" * (512 * 1024 // 15)
+    origin_protocols = []
+
+    class DownloadOrigin(H3EchoServer):
+        def http_headers_received(self, event):
+            origin_protocols.append(self._quic.tls.alpn_negotiated)
+            self.http.send_headers(
+                event.stream_id,
+                [
+                    (b":status", b"200"),
+                    (b"content-length", str(len(body)).encode()),
+                    (b"x-file", b"fixture"),
+                ],
+            )
+            self.http.send_data(event.stream_id, body, end_stream=False)
+            self.http.send_headers(
+                event.stream_id, [(b"x-trailer", b"done")], end_stream=True
+            )
+            self.transmit()
+
+    ps, tls, state = Proxyserver(), TlsConfig(), HelperAddon()
+    with taddons.context(ps, NextLayer(), tls, state) as tctx:
+        tctx.configure(tls, confdir=str(tmp_path), ssl_insecure=True)
+        async with quic_server(DownloadOrigin, ["h3"]) as origin:
+            mode = f"reverse:http3://{origin[0]}:{origin[1]}@127.0.0.1:0"
+            tctx.configure(ps, mode=[mode])
+            assert await ps.setup_servers()
+            ps.running()
+            try:
+                async with quic_connect(
+                    H3Client, ["h3"], ps.listen_addrs()[0]
+                ) as client:
+                    assert client._quic.tls.alpn_negotiated == "h3"
+                    headers = [
+                        (b":method", b"GET"),
+                        (b":scheme", b"https"),
+                        (b":authority", b"example.mitmproxy.org"),
+                        (b":path", b"/download"),
+                    ]
+                    baseline = await client.request(headers).wait_result()
+                    tctx.options.download_blocking_hashes = ["0" * 64]
+                    allowed = await client.request(headers).wait_result()
+                    assert allowed.headers == baseline.headers
+                    assert (
+                        allowed.trailers
+                        == baseline.trailers
+                        == [(b"x-trailer", b"done")]
+                    )
+                    assert allowed.data == baseline.data == body
+                    assert state.flows[-1].response.http_version == "HTTP/3"
+                    assert state.flows[-1].client_conn.alpn == b"h3"
+                    tctx.options.download_blocking_hashes = [
+                        hashlib.sha256(body).hexdigest()
+                    ]
+                    blocked = await client.request(headers).wait_result()
+                    assert dict(blocked.headers)[b":status"] == b"403"
+                    assert blocked.data == b"Download blocked by hash denylist.\n"
+                    assert origin_protocols == ["h3", "h3", "h3"]
+                    assert _download.Spool.total_size == 0
+            finally:
+                await ps.servers.update([])
+                await _wait_for_connection_closes(ps)
+
+
+@pytest.mark.parametrize("protocol", ["http/1.1", "h2"])
+async def test_download_blocking_tls(tmp_path, protocol):
+    body = b"TLS content that is long enough to exercise flow control" * 4000
+
+    async def origin(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+            + str(len(body)).encode()
+            + b"\r\n\r\n"
+        )
+        writer.write(body)
+        await writer.drain()
+
+    origin_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    origin_tls.load_cert_chain(
+        tlsdata.path("../net/data/verificationcerts/trusted-leaf.crt"),
+        tlsdata.path("../net/data/verificationcerts/trusted-leaf.key"),
+    )
+    client_tls = ssl.create_default_context()
+    client_tls.check_hostname = False
+    client_tls.verify_mode = ssl.CERT_NONE
+    client_tls.set_alpn_protocols([protocol])
+    ps, tls = Proxyserver(), TlsConfig()
+
+    async def request():
+        reader, writer = await asyncio.open_connection(
+            *ps.listen_addrs()[0],
+            ssl=client_tls,
+            server_hostname="example.mitmproxy.org",
+        )
+        try:
+            assert (
+                writer.get_extra_info("ssl_object").selected_alpn_protocol() == protocol
+            )
+            if protocol == "http/1.1":
+                writer.write(
+                    b"GET /download HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n"
+                )
+                head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+                return int(head.split(b" ")[1]), await asyncio.wait_for(
+                    reader.read(), 5
+                )
+
+            connection = h2.connection.H2Connection()
+            connection.initiate_connection()
+            connection.send_headers(
+                1,
+                [
+                    (b":method", b"GET"),
+                    (b":path", b"/download"),
+                    (b":authority", b"example.mitmproxy.org"),
+                    (b":scheme", b"https"),
+                ],
+                end_stream=True,
+            )
+            writer.write(connection.data_to_send())
+            data = bytearray()
+            status = None
+            while received := await asyncio.wait_for(reader.read(65536), 5):
+                for event in connection.receive_data(received):
+                    if isinstance(event, h2.events.ResponseReceived):
+                        status = int(dict(event.headers)[b":status"])
+                    elif isinstance(event, h2.events.DataReceived):
+                        data.extend(event.data)
+                        connection.acknowledge_received_data(
+                            event.flow_controlled_length, event.stream_id
+                        )
+                    elif isinstance(event, h2.events.StreamEnded):
+                        return status, bytes(data)
+                writer.write(connection.data_to_send())
+                await writer.drain()
+            raise AssertionError("HTTP/2 connection ended before the response")
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    with taddons.context(ps, NextLayer(), tls) as tctx:
+        async with tcp_server(origin, ssl=origin_tls) as addr:
+            tctx.configure(
+                tls, confdir=str(tmp_path), ssl_insecure=True, upstream_cert=False
+            )
+            tctx.configure(
+                ps,
+                mode=[f"reverse:https://{addr[0]}:{addr[1]}@127.0.0.1:0"],
+                connection_strategy="lazy",
+            )
+            assert await ps.setup_servers()
+            ps.running()
+            try:
+                baseline = await request()
+                assert baseline == (200, body)
+                tctx.options.download_blocking_hashes = ["0" * 64]
+                assert await request() == baseline
+                tctx.options.download_blocking_hashes = [
+                    hashlib.sha256(body).hexdigest()
+                ]
+                assert await request() == (403, b"Download blocked by hash denylist.\n")
+                assert _download.Spool.total_size == 0
+            finally:
+                await ps.servers.update([])
+                await _wait_for_connection_closes(ps)
+
+
+@pytest.mark.parametrize("coding", ["identity", "gzip", "deflate", "br", "zstd"])
+async def test_download_preserves_coding_and_cleans_spools(
+    tmp_path, monkeypatch, coding
+):
+    raw = random.Random(5).randbytes(36_000)
+    encoded = encoding.encode(raw, coding)
+    release = asyncio.Event()
+    files = []
+    tempfile = _download.tempfile.TemporaryFile
+
+    class CheckedSpool:
+        def __init__(self, file, original):
+            self.file = file
+            self.original = original
+
+        def __getattr__(self, name):
+            return getattr(self.file, name)
+
+        def write(self, data):
+            offset = self.file.tell()
+            expected = bytearray(self.original[offset : offset + len(data)])
+            for index in range(
+                -offset % _download.BLOCK_SIZE, len(expected), _download.BLOCK_SIZE
+            ):
+                expected[index] ^= _download.XOR_MASK
+            assert data == expected
+            return self.file.write(data)
+
+    def capture_spool(**kwargs):
+        file = CheckedSpool(
+            tempfile(dir=tmp_path, **kwargs), (encoded, raw)[len(files)]
+        )
+        files.append(file)
+        return file
+
+    monkeypatch.setattr(_download.tempfile, "TemporaryFile", capture_spool)
+
+    async def origin(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(
+            f"HTTP/1.1 200 OK\r\nContent-Length: {len(encoded)}\r\nContent-Encoding: {coding}\r\n"
+            "Connection: close\r\n\r\n".encode()
+        )
+        writer.write(encoded[:-8])
+        await writer.drain()
+        await release.wait()
+        writer.write(encoded[-8:])
+        await writer.drain()
+
+    async def connect(addr):
+        reader, writer = await asyncio.open_connection(*addr)
+        writer.write(
+            b"GET /download HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n"
+        )
+        return reader, writer
+
+    ps = Proxyserver()
+    with taddons.context(ps, NextLayer()) as tctx:
+        async with tcp_server(origin) as origin_addr:
+            tctx.configure(
+                ps,
+                mode=[f"reverse:http://{origin_addr[0]}:{origin_addr[1]}@127.0.0.1:0"],
+            )
+            assert await ps.setup_servers()
+            ps.running()
+            addr = ps.listen_addrs()[0]
+            writer = None
+            try:
+                release.set()
+                reader, writer = await connect(addr)
+                baseline = await asyncio.wait_for(reader.read(), 5)
+                assert baseline.partition(b"\r\n\r\n")[2] == encoded
+                writer.close()
+                await writer.wait_closed()
+
+                tctx.options.download_blocking_hashes = ["0" * 64]
+                reader, writer = await connect(addr)
+                assert await asyncio.wait_for(reader.read(), 5) == baseline
+                writer.close()
+                await writer.wait_closed()
+                assert all(file.closed for file in files)
+
+                files.clear()
+                release.clear()
+                tctx.options.download_blocking_hashes = [
+                    hashlib.sha256(raw).hexdigest()
+                ]
+                reader, writer = await connect(addr)
+                response = asyncio.create_task(reader.readuntil(b"\r\n\r\n"))
+                async with asyncio.timeout(5):
+                    expected_files = 2 if coding == "br" else 1
+                    while len(files) < expected_files:
+                        await asyncio.sleep(0.001)
+                completed, _ = await asyncio.wait({response}, timeout=0.025)
+                assert not completed
+                assert not reader._buffer
+                for file, original in zip(files, (encoded, raw), strict=False):
+                    file.seek(0)
+                    stored = file.read()
+                    assert len(stored) > 2 * _download.BLOCK_SIZE
+                    for index in range(0, len(stored), _download.BLOCK_SIZE):
+                        assert stored[index] ^ _download.XOR_MASK == original[index]
+                        assert (
+                            stored[index + 1 : index + _download.BLOCK_SIZE]
+                            == original[
+                                index + 1 : min(
+                                    len(stored), index + _download.BLOCK_SIZE
+                                )
+                            ]
+                        )
+                release.set()
+                head = await asyncio.wait_for(response, 5)
+                assert head.startswith(b"HTTP/1.1 403 ")
+                assert (
+                    await asyncio.wait_for(reader.read(), 5)
+                    == b"Download blocked by hash denylist.\n"
+                )
+                assert len(files) == expected_files and all(
+                    file.closed for file in files
+                )
+                assert not list(tmp_path.iterdir())
+                assert _download.Spool.total_size == 0
+            finally:
+                release.set()
+                if writer is not None:
+                    writer.close()
+                    await writer.wait_closed()
+                await ps.servers.update([])
+                await _wait_for_connection_closes(ps)

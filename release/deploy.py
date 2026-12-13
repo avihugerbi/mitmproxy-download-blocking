@@ -68,9 +68,12 @@ if __name__ == "__main__":
 
     # Upload releases to PyPI
     if tag:
-        print(f"Uploading wheel to PyPI...")
-        (whl,) = root.glob("release/dist/mitmproxy-*-py3-none-any.whl")
-        subprocess.check_call(["twine", "upload", whl])
+        print("Uploading packages to PyPI...")
+        wheels = sorted(root.glob(f"release/dist/mitmproxy-{tag}-cp312-abi3-*.whl"))
+        if not wheels:
+            raise RuntimeError(f"No platform wheels found for mitmproxy {tag}")
+        (sdist,) = root.glob(f"release/dist/mitmproxy-{tag}.tar.gz")
+        subprocess.check_call(["twine", "upload", *wheels, sdist])
 
     # Upload docs
     def upload_docs(path: str, src: Path = root / "docs/public"):

@@ -4,6 +4,8 @@ MANIFEST
 /venv*
 /.venv*
 *.py[cdo]
+/mitmproxy/_download_brotli*.pyd
+/mitmproxy/_download_brotli*.so
 *.swp
 *.swo
 *.sqlite

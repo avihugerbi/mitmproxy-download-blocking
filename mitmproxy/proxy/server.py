@@ -123,6 +123,7 @@ class ConnectionHandler(metaclass=abc.ABCMeta):
 
         # workaround for https://bugs.python.org/issue40124 / https://bugs.python.org/issue29930
         self._drain_lock = asyncio.Lock()
+        self._read_pauses: dict[Connection, tuple[asyncio.Event, int]] = {}
 
     async def handle_client(self) -> None:
         asyncio_utils.set_current_task_debug_info(
@@ -282,6 +283,8 @@ class ConnectionHandler(metaclass=abc.ABCMeta):
         assert reader
         while True:
             try:
+                while connection in self._read_pauses:
+                    await self._read_pauses[connection][0].wait()
                 data = await reader.read(65535)
                 if not data:
                     raise OSError("Connection closed by peer.")
@@ -340,6 +343,32 @@ class ConnectionHandler(metaclass=abc.ABCMeta):
                     except OSError as e:
                         if transport.handler is not None:
                             transport.handler.cancel(f"Error sending data: {e}")
+
+    async def drain_writer(self, command: commands.DrainWriter) -> None:
+        transport = self.transports.get(command.connection)
+        writer = transport.writer if transport else None
+        ready = False
+        if writer and not writer.is_closing():
+            try:
+                await writer.drain()
+                ready = not writer.is_closing()
+            except OSError:
+                pass
+        await self.server_event(events.DrainWriterCompleted(command, ready))
+
+    def set_read_paused(self, command: commands.SetReadPaused) -> None:
+        connection = command.connection
+        existing = self._read_pauses.get(connection)
+        if command.paused:
+            event, count = existing or (asyncio.Event(), 0)
+            self._read_pauses[connection] = event, count + 1
+        elif existing is not None:
+            event, count = existing
+            if count == 1:
+                self._read_pauses.pop(connection)
+                event.set()
+            else:
+                self._read_pauses[connection] = event, count - 1
 
     async def on_timeout(self) -> None:
         try:
@@ -408,6 +437,15 @@ class ConnectionHandler(metaclass=abc.ABCMeta):
                         )
                         assert task is not None
                         self.wakeup_timer.add(task)
+                    elif isinstance(command, commands.DrainWriter):
+                        asyncio_utils.create_task(
+                            self.drain_writer(command),
+                            name="drain_download_replay",
+                            keep_ref=True,
+                            client=self.client.peername,
+                        )
+                    elif isinstance(command, commands.SetReadPaused):
+                        self.set_read_paused(command)
                     elif (
                         isinstance(command, commands.ConnectionCommand)
                         and command.connection not in self.transports

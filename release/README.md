@@ -15,7 +15,7 @@
 
 ### PyPi
 
-- CI will automatically push a wheel to GitHub:  
+- CI publishes platform wheels and a source distribution on PyPI.
   https://pypi.python.org/pypi/mitmproxy
 
 ### Docker
